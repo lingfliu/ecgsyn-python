@@ -1,4 +1,8 @@
+import json
 import math
+import os
+from datetime import datetime
+
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import signal
@@ -234,21 +238,23 @@ MARK_COLORS = ["#2878B5", "#D62728", "#2CA02C", "#9467BD"]
 MARK_LABELS = ["Diastolic (foot)", "Systolic peak", "Dicrotic notch", "Dicrotic wave"]
 
 
-def monitor_readings(t, p, imarks, window):
+def monitor_readings(t, p, imarks):
     '''
-    Comme un moniteur : SYS/DIA (PAM), fréquence cardiaque et PPV,
-    calculées uniquement sur la partie visible de la courbe.
+    Comme un moniteur : SYS/DIA (PAM), fréquence cardiaque et PPV.
+    Renvoie un dictionnaire de nombres (None si la valeur n'est pas mesurable).
     '''
-    feet = np.where((imarks == 0) & (t <= window))[0]
-    peaks = np.where((imarks == 1) & (t <= window))[0]
+    t, p, imarks = np.asarray(t), np.asarray(p), np.asarray(imarks)
+    feet = np.where(imarks == 0)[0]
+    peaks = np.where(imarks == 1)[0]
+    readings = {"sys": None, "dia": None, "map": None, "hr": None, "ppv": None}
     if len(feet) < 2 or len(peaks) < 1:
-        return "ART   ---/---\n      (---)\nHR     -- /min\nPPV    -- %"
+        return readings
 
-    sys_v = np.mean(p[peaks])
-    dia_v = np.mean(p[feet])
+    readings["sys"] = float(np.mean(p[peaks]))
+    readings["dia"] = float(np.mean(p[feet]))
     # PAM = moyenne de la pression sur des battements complets
-    pam = np.mean(p[feet[0]:feet[-1]])
-    hr = 60 / np.mean(np.diff(t[feet]))
+    readings["map"] = float(np.mean(p[feet[0]:feet[-1]]))
+    readings["hr"] = float(60 / np.mean(np.diff(t[feet])))
 
     # pression pulsée de chaque battement : pic - pied qui le précède
     pp = []
@@ -258,14 +264,19 @@ def monitor_readings(t, p, imarks, window):
             pp.append(p[pk] - p[before[-1]])
     if len(pp) >= 2:
         pp = np.array(pp)
-        ppv = 100 * (pp.max() - pp.min()) / ((pp.max() + pp.min()) / 2)
-        ppv_txt = f"{ppv:4.0f}"
-    else:
-        ppv_txt = "  --"
+        readings["ppv"] = float(100 * (pp.max() - pp.min()) / ((pp.max() + pp.min()) / 2))
+    return readings
 
-    return (f"ART  {sys_v:3.0f}/{dia_v:<3.0f}\n"
-            f"      ({pam:3.0f})\n"
-            f"HR   {hr:4.0f} /min\n"
+
+def format_monitor(readings):
+    '''Texte affiché dans l'encadré noir façon moniteur'''
+    r = readings
+    if r["sys"] is None:
+        return "ART   ---/---\n      (---)\nHR     -- /min\nPPV    -- %"
+    ppv_txt = f"{r['ppv']:4.0f}" if r["ppv"] is not None else "  --"
+    return (f"ART  {r['sys']:3.0f}/{r['dia']:<3.0f}\n"
+            f"      ({r['map']:3.0f})\n"
+            f"HR   {r['hr']:4.0f} /min\n"
             f"PPV  {ppv_txt} %")
 
 
@@ -319,6 +330,160 @@ PRESETS = {
 }
 
 
+# ======================================================================
+# API : fonctions utilisables sans interface graphique
+# (appelées par l'interface matplotlib ci-dessous ET par le back-end FastAPI)
+# ======================================================================
+
+# Paramètres par défaut d'une simulation
+DEFAULT_PARAMS = {
+    "time_to_draw": 8,
+    "sfabp": 250,
+    "hrmean": 75,
+    "hrstd": 1.0,
+    "sys": 120,
+    "dia": 80,
+    "ppv": 5,
+    "peakfrac": 0.3,
+    "notch": 0.6,
+    "tau": 1.5,
+    "regurg": 0.0,
+    "damping": 0.65,
+    "fn": 20,
+    "rr_resp": 12,
+    "anoise": 0.0,
+    "seed": 0,
+}
+
+# Paramètres réglables : libellé et bornes (utilisés pour les curseurs,
+# côté matplotlib comme côté Vue). Les 7 premiers = colonne de gauche.
+PARAM_SPECS = {
+    "time_to_draw": {"label": "Window (s)", "min": 2, "max": 30},
+    "hrmean": {"label": "Heart rate (BPM)", "min": 30, "max": 180},
+    "hrstd": {"label": "HR std (BPM)", "min": 0, "max": 10},
+    "sys": {"label": "Systolic (mmHg)", "min": 60, "max": 220},
+    "dia": {"label": "Diastolic (mmHg)", "min": 20, "max": 130},
+    "ppv": {"label": "Resp. PPV (%)", "min": 0, "max": 40},
+    "rr_resp": {"label": "Resp. rate (/min)", "min": 6, "max": 40},
+    "peakfrac": {"label": "Upstroke delay", "min": 0.1, "max": 0.8},
+    "notch": {"label": "Dicrotic notch depth", "min": 0, "max": 1.5},
+    "tau": {"label": "Diastolic decay RC (s)", "min": 0.3, "max": 4},
+    "regurg": {"label": "Aortic regurgitation", "min": 0, "max": 1},
+    "damping": {"label": "Line damping ζ", "min": 0.05, "max": 2},
+    "fn": {"label": "Line natural freq (Hz)", "min": 4, "max": 40},
+    "anoise": {"label": "Noise (mmHg)", "min": 0, "max": 5},
+}
+
+INT_PARAMS = {"sfabp", "seed"}
+
+
+def check_params(params=None):
+    '''
+    Complète les paramètres donnés avec les valeurs par défaut et les vérifie.
+    Lève ValueError si un paramètre est inconnu ou hors bornes.
+    '''
+    p = dict(DEFAULT_PARAMS)
+    for name, value in (params or {}).items():
+        if name not in DEFAULT_PARAMS:
+            raise ValueError(f"Paramètre inconnu : {name}")
+        value = int(value) if name in INT_PARAMS else float(value)
+        spec = PARAM_SPECS.get(name)
+        if spec and not spec["min"] <= value <= spec["max"]:
+            raise ValueError(f"{name} doit être entre {spec['min']} et {spec['max']}")
+        p[name] = value
+    if p["sfabp"] <= 0:
+        raise ValueError("sfabp doit être > 0")
+    if p["sys"] <= p["dia"]:
+        raise ValueError("sys doit être supérieure à dia")
+    return p
+
+
+def generate_abp(params=None):
+    '''
+    Fonction principale : paramètres -> données de pression artérielle.
+
+    params : dictionnaire (partiel ou complet) de paramètres, voir DEFAULT_PARAMS.
+    Renvoie un dictionnaire directement sérialisable en JSON :
+        signal      : "abp"
+        params      : paramètres complets utilisés
+        readings    : valeurs lues comme sur un moniteur (sys, dia, map, hr, ppv)
+        t           : temps (s)
+        p           : pression (mmHg)
+        marks       : marqueur de chaque échantillon (-1, 0, 1, 2, 3)
+        mark_labels : nom des marqueurs 0..3
+    '''
+    prm = check_params(params)
+    p, marks = abpsyn(
+        sfabp=prm["sfabp"],
+        N=calc_N(prm["hrmean"], prm["time_to_draw"]),
+        anoise=prm["anoise"],
+        hrmean=prm["hrmean"],
+        hrstd=prm["hrstd"],
+        sys=prm["sys"],
+        dia=prm["dia"],
+        peakfrac=prm["peakfrac"],
+        notch=prm["notch"],
+        tau=prm["tau"],
+        regurg=prm["regurg"],
+        ppv=prm["ppv"],
+        damping=prm["damping"],
+        fn=prm["fn"],
+        fresp=prm["rr_resp"] / 60,
+        seed=prm["seed"],
+    )
+    t = np.arange(len(p)) / prm["sfabp"]
+
+    # On ne garde que la fenêtre demandée
+    keep = t <= prm["time_to_draw"]
+    t, p, marks = t[keep], p[keep], marks[keep]
+
+    return {
+        "signal": "abp",
+        "params": prm,
+        "readings": monitor_readings(t, p, marks),
+        "t": np.round(t, 4).tolist(),
+        "p": np.round(p, 3).tolist(),
+        "marks": marks.tolist(),
+        "mark_labels": MARK_LABELS,
+    }
+
+
+def export_abp(data, fmt="csv"):
+    '''
+    Convertit les données renvoyées par generate_abp() en texte exportable.
+    fmt = "csv"  : une ligne par échantillon (time_s, pressure_mmHg, mark)
+    fmt = "json" : paramètres + mesures + échantillons
+    '''
+    if fmt == "csv":
+        lines = ["time_s,pressure_mmHg,mark"]
+        for t, p, mk in zip(data["t"], data["p"], data["marks"]):
+            label = data["mark_labels"][mk] if mk >= 0 else ""
+            lines.append(f"{t},{p},{label}")
+        return "\n".join(lines) + "\n"
+    if fmt == "json":
+        content = dict(data)
+        content["exported_at"] = datetime.now().isoformat(timespec="seconds")
+        return json.dumps(content, indent=2, ensure_ascii=False)
+    raise ValueError(f"Format inconnu : {fmt} (csv ou json)")
+
+
+def save_abp(data, folder="exports", formats=("csv", "json")):
+    '''Enregistre les données dans des fichiers horodatés ; renvoie les chemins créés'''
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    paths = []
+    for fmt in formats:
+        path = os.path.join(folder, f"abp_{stamp}.{fmt}")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(export_abp(data, fmt))
+        paths.append(path)
+    return paths
+
+
+# ======================================================================
+# Interface interactive matplotlib
+# ======================================================================
+
 def interactive_abp():
 
     from matplotlib.widgets import Slider, Button, RadioButtons
@@ -327,46 +492,15 @@ def interactive_abp():
     # Initial parameters
     # ----------------------------------
 
-    params = {
-        "time_to_draw": 8,
-        "sfabp": 250,
-        "hrmean": 75,
-        "hrstd": 1.0,
-        "sys": 120,
-        "dia": 80,
-        "ppv": 5,
-        "peakfrac": 0.3,
-        "notch": 0.6,
-        "tau": 1.5,
-        "regurg": 0.0,
-        "damping": 0.65,
-        "fn": 20,
-        "rr_resp": 12,
-        "anoise": 0.0,
-        "seed": 0,
-    }
+    params = dict(DEFAULT_PARAMS)
+    state = {"busy": False,   # suspend le rafraîchissement pendant un réglage groupé
+             "data": None}    # dernières données générées (pour l'export)
 
     def generate():
-        p, marks = abpsyn(
-            sfabp=params["sfabp"],
-            N=calc_N(params["hrmean"], params["time_to_draw"]),
-            anoise=params["anoise"],
-            hrmean=params["hrmean"],
-            hrstd=params["hrstd"],
-            sys=params["sys"],
-            dia=params["dia"],
-            peakfrac=params["peakfrac"],
-            notch=params["notch"],
-            tau=params["tau"],
-            regurg=params["regurg"],
-            ppv=params["ppv"],
-            damping=params["damping"],
-            fn=params["fn"],
-            fresp=params["rr_resp"] / 60,
-            seed=params["seed"],
-        )
-        t = np.arange(len(p)) / params["sfabp"]
-        return t, p, marks
+        data = generate_abp(params)
+        state["data"] = data
+        return (np.asarray(data["t"]), np.asarray(data["p"]),
+                np.asarray(data["marks"]))
 
     t, p, marks = generate()
 
@@ -411,35 +545,21 @@ def interactive_abp():
         sliders[name] = Slider(slider_ax, label, minimum, maximum,
                                valinit=params[name])
 
-    left_col = [
-        ("time_to_draw", "Window (s)", 2, 30),
-        ("hrmean", "Heart rate (BPM)", 30, 180),
-        ("hrstd", "HR std (BPM)", 0, 10),
-        ("sys", "Systolic (mmHg)", 60, 220),
-        ("dia", "Diastolic (mmHg)", 20, 130),
-        ("ppv", "Resp. PPV (%)", 0, 40),
-        ("rr_resp", "Resp. rate (/min)", 6, 40),
-    ]
-    right_col = [
-        ("peakfrac", "Upstroke delay", 0.1, 0.8),
-        ("notch", "Dicrotic notch depth", 0, 1.5),
-        ("tau", "Diastolic decay RC (s)", 0.3, 4),
-        ("regurg", "Aortic regurgitation", 0, 1),
-        ("damping", "Line damping ζ", 0.05, 2),
-        ("fn", "Line natural freq (Hz)", 4, 40),
-        ("anoise", "Noise (mmHg)", 0, 5),
-    ]
+    names = list(PARAM_SPECS)
+    left_col, right_col = names[:7], names[7:]
 
-    for row, (name, label, lo, hi) in enumerate(left_col):
-        create_slider(name, label, [0.14, 0.41 - row * 0.05, 0.28, 0.026], lo, hi)
-    for row, (name, label, lo, hi) in enumerate(right_col):
-        create_slider(name, label, [0.64, 0.41 - row * 0.05, 0.28, 0.026], lo, hi)
+    for row, name in enumerate(left_col):
+        spec = PARAM_SPECS[name]
+        create_slider(name, spec["label"], [0.14, 0.41 - row * 0.05, 0.28, 0.026],
+                      spec["min"], spec["max"])
+    for row, name in enumerate(right_col):
+        spec = PARAM_SPECS[name]
+        create_slider(name, spec["label"], [0.64, 0.41 - row * 0.05, 0.28, 0.026],
+                      spec["min"], spec["max"])
 
     # ----------------------------------
     # Update
     # ----------------------------------
-
-    state = {"busy": False}   # suspend le rafraîchissement pendant un réglage groupé des curseurs
 
     def redraw():
         try:
@@ -452,10 +572,8 @@ def interactive_abp():
                     if len(idx) > 0 else np.empty((0, 2))
                 )
             ax.set_xlim(0, params["time_to_draw"])
-            visible = p[t <= params["time_to_draw"]]
-            ax.set_ylim(max(0, visible.min() - 15), visible.max() + 25)
-            monitor.set_text(monitor_readings(t, p, marks,
-                                              params["time_to_draw"]))
+            ax.set_ylim(max(0, p.min() - 15), p.max() + 25)
+            monitor.set_text(format_monitor(state["data"]["readings"]))
             fig.canvas.draw_idle()
         except Exception as e:
             print("ABP generation error:", e)
@@ -481,9 +599,12 @@ def interactive_abp():
     # Presets
     # ----------------------------------
 
-    fig.text(0.81, 0.66, "Clinical presets", fontsize=11, fontweight="bold")
-    radio_ax = fig.add_axes([0.81, 0.45, 0.18, 0.20])
-    radio = RadioButtons(radio_ax, list(PRESETS.keys()))
+    fig.text(0.81, 0.665, "Clinical presets", fontsize=14, fontweight="bold")
+    radio_ax = fig.add_axes([0.81, 0.445, 0.185, 0.215])
+    n_presets = len(PRESETS)
+    radio = RadioButtons(radio_ax, list(PRESETS.keys()),
+                         label_props={"fontsize": [13] * n_presets},
+                         radio_props={"s": [160] * n_presets})
     radio.on_clicked(lambda label: set_many(PRESETS[label]))
 
     # ----------------------------------
@@ -508,6 +629,37 @@ def interactive_abp():
         redraw()
 
     new_button.on_clicked(new_beats)
+
+    export_button = Button(fig.add_axes([0.69, 0.04, 0.11, 0.05]), "Export data")
+    export_msg = fig.text(0.08, 0.055, "", fontsize=9, color="#2CA02C")
+
+    def export(event):
+        try:
+            paths = save_abp(state["data"])
+            export_msg.set_color("#2CA02C")
+            export_msg.set_text("Exported: " + "  |  ".join(paths))
+        except Exception as e:
+            export_msg.set_color("#D62728")
+            export_msg.set_text(f"Export error: {e}")
+        fig.canvas.draw_idle()
+
+    export_button.on_clicked(export)
+
+    # ----------------------------------
+    # Afficher / cacher les points de contrôle des courbes
+    # ----------------------------------
+
+    points_button = Button(fig.add_axes([0.57, 0.04, 0.11, 0.05]), "Hide points")
+
+    def toggle_points(event):
+        visible = not markers[0].get_visible()
+        for m in markers:
+            m.set_visible(visible)
+        ax.get_legend().set_visible(visible)   # la légende ne décrit que les points
+        points_button.label.set_text("Hide points" if visible else "Show points")
+        fig.canvas.draw_idle()
+
+    points_button.on_clicked(toggle_points)
 
     redraw()
     plt.show()
