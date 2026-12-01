@@ -1,4 +1,8 @@
+import json
 import math
+import os
+from datetime import datetime
+
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy import signal
@@ -256,30 +260,47 @@ MARK_COLORS = ["#2878B5", "#D62728", "#2CA02C", "#9467BD"]
 MARK_LABELS = ["Foot", "Systolic peak", "Dicrotic notch", "Diastolic peak"]
 
 
-def monitor_readings(t, pleth, imarks, spo2, sao2, window):
+def monitor_readings(t, pleth, imarks, spo2, sao2):
     '''
     Comme un moniteur : SpO2, fréquence du pouls (PR) et indice de perfusion (PI),
-    lus sur la partie visible de la courbe. Renvoie aussi la vraie SaO2 pour comparer.
+    plus la vraie SaO2 en fin de fenêtre (pour comparer) et l'alarme SpO2 < 90 %.
+    Renvoie un dictionnaire de nombres (None si la valeur n'est pas mesurable).
     '''
-    vis = t <= window
-    shown = spo2[vis]
-    shown = shown[~np.isnan(shown)]
-    spo2_txt = f"{shown[-1]:3.0f}" if len(shown) else " --"
-    sat_true = sao2[vis][-1] if np.any(vis) else np.nan
+    t, pleth, imarks = np.asarray(t), np.asarray(pleth), np.asarray(imarks)
+    spo2 = np.asarray(spo2, dtype=float)
+    sao2 = np.asarray(sao2, dtype=float)
 
-    feet = np.where((imarks == 0) & vis)[0]
+    shown = spo2[~np.isnan(spo2)]
+    readings = {
+        "spo2": float(shown[-1]) if len(shown) else None,
+        "pr": None,
+        "pi": None,
+        "sao2": float(sao2[-1]) if len(sao2) else None,
+    }
+    feet = np.where(imarks == 0)[0]
     if len(feet) >= 2:
-        pr_txt = f"{60 / np.mean(np.diff(t[feet])):4.0f}"
+        readings["pr"] = float(60 / np.mean(np.diff(t[feet])))
         pis = [np.ptp(pleth[a:b]) for a, b in zip(feet[:-1], feet[1:])]
-        pi_txt = f"{np.mean(pis):4.1f}"
-    else:
-        pr_txt, pi_txt = "  --", "  --"
+        readings["pi"] = float(np.mean(pis))
+    readings["alarm"] = readings["spo2"] is not None and readings["spo2"] < 90
+    return readings
 
-    text = (f"SpO2  {spo2_txt} %\n"
+
+def format_monitor(readings):
+    '''Texte affiché dans l'encadré noir façon moniteur'''
+    r = readings
+    spo2_txt = f"{r['spo2']:3.0f}" if r["spo2"] is not None else " --"
+    pr_txt = f"{r['pr']:4.0f}" if r["pr"] is not None else "  --"
+    pi_txt = f"{r['pi']:4.1f}" if r["pi"] is not None else "  --"
+    return (f"SpO2  {spo2_txt} %\n"
             f"PR   {pr_txt} /min\n"
             f"PI   {pi_txt} %")
-    low = len(shown) > 0 and shown[-1] < 90
-    return text, low, sat_true
+
+
+def to_list(x, decimals):
+    '''Tableau numpy -> liste JSON (les NaN deviennent None, car JSON n'accepte pas NaN)'''
+    x = np.round(np.asarray(x, dtype=float), decimals)
+    return [None if np.isnan(v) else float(v) for v in x]
 
 
 def main():
@@ -326,6 +347,177 @@ PRESETS = {
 }
 
 
+# ======================================================================
+# API : fonctions utilisables sans interface graphique
+# (appelées par l'interface matplotlib ci-dessous ET par le back-end FastAPI)
+# ======================================================================
+
+# Paramètres par défaut d'une simulation
+DEFAULT_PARAMS = {
+    "time_to_draw": 10,
+    "sfppg": 125,
+    "hrmean": 75,
+    "hrstd": 1.0,
+    "sao2": 98,
+    "pi": 3.0,
+    "pvi": 5,
+    "rr_resp": 12,
+    "reflect": 0.5,
+    "cohb": 0,
+    "motion": 0.0,
+    "anoise": 0.0,
+    "desat": 0,
+    "desat_t": 40,
+    "desat_dur": 40,
+    "seed": 0,
+}
+
+# Paramètres réglables : libellé et bornes (utilisés pour les curseurs,
+# côté matplotlib comme côté Vue). Les 7 premiers = colonne de gauche.
+PARAM_SPECS = {
+    "time_to_draw": {"label": "Window (s)", "min": 3, "max": 120},
+    "hrmean": {"label": "Heart rate (BPM)", "min": 30, "max": 180},
+    "hrstd": {"label": "HR std (BPM)", "min": 0, "max": 10},
+    "sao2": {"label": "True SaO2 (%)", "min": 50, "max": 100},
+    "pi": {"label": "Perfusion index (%)", "min": 0.1, "max": 10},
+    "pvi": {"label": "Resp. variation PVI (%)", "min": 0, "max": 40},
+    "rr_resp": {"label": "Resp. rate (/min)", "min": 6, "max": 40},
+    "reflect": {"label": "Diastolic wave ratio", "min": 0, "max": 1},
+    "cohb": {"label": "COHb (%)", "min": 0, "max": 40},
+    "motion": {"label": "Motion artifact (%DC)", "min": 0, "max": 3},
+    "anoise": {"label": "Noise (%DC)", "min": 0, "max": 0.1},
+    "desat": {"label": "Desaturation depth (%)", "min": 0, "max": 40},
+    "desat_t": {"label": "Desaturation center (s)", "min": 0, "max": 120},
+    "desat_dur": {"label": "Desaturation length (s)", "min": 10, "max": 120},
+}
+
+INT_PARAMS = {"sfppg", "seed"}
+
+
+def check_params(params=None):
+    '''
+    Complète les paramètres donnés avec les valeurs par défaut et les vérifie.
+    Lève ValueError si un paramètre est inconnu ou hors bornes.
+    '''
+    p = dict(DEFAULT_PARAMS)
+    for name, value in (params or {}).items():
+        if name not in DEFAULT_PARAMS:
+            raise ValueError(f"Paramètre inconnu : {name}")
+        value = int(value) if name in INT_PARAMS else float(value)
+        spec = PARAM_SPECS.get(name)
+        if spec and not spec["min"] <= value <= spec["max"]:
+            raise ValueError(f"{name} doit être entre {spec['min']} et {spec['max']}")
+        p[name] = value
+    if p["sfppg"] <= 0:
+        raise ValueError("sfppg doit être > 0")
+    return p
+
+
+def generate_spo2(params=None):
+    '''
+    Fonction principale : paramètres -> données d'oxymétrie de pouls.
+
+    params : dictionnaire (partiel ou complet) de paramètres, voir DEFAULT_PARAMS.
+    Renvoie un dictionnaire directement sérialisable en JSON :
+        signal      : "spo2"
+        params      : paramètres complets utilisés
+        readings    : valeurs lues comme sur un moniteur (spo2, pr, pi, sao2, alarm)
+        t           : temps (s)
+        pleth       : pléthysmogramme (% du DC)
+        marks       : marqueur de chaque échantillon (-1, 0, 1, 2, 3)
+        mark_labels : nom des marqueurs 0..3
+        spo2        : SpO2 affichée par l'oxymètre (%), None avant le premier battement
+        sao2        : vraie saturation au doigt (%)
+        red, ir     : intensités lumineuses brutes reçues (rouge, infrarouge)
+    '''
+    prm = check_params(params)
+    # Si une désaturation est demandée, on génère assez de battements pour la couvrir
+    span = prm["time_to_draw"]
+    if prm["desat"] > 0:
+        span = max(span, prm["desat_t"] + prm["desat_dur"] / 2)
+    pleth, marks, red, ir, spo2, sao2 = spo2syn(
+        sfppg=prm["sfppg"],
+        N=calc_N(prm["hrmean"], span),
+        anoise=prm["anoise"],
+        hrmean=prm["hrmean"],
+        hrstd=prm["hrstd"],
+        sao2=prm["sao2"],
+        pi=prm["pi"],
+        reflect=prm["reflect"],
+        pvi=prm["pvi"],
+        fresp=prm["rr_resp"] / 60,
+        cohb=prm["cohb"],
+        motion=prm["motion"],
+        desat=prm["desat"],
+        desat_t=prm["desat_t"],
+        desat_dur=prm["desat_dur"],
+        seed=prm["seed"],
+    )
+    t = np.arange(len(pleth)) / prm["sfppg"]
+
+    # On ne garde que la fenêtre demandée
+    keep = t <= prm["time_to_draw"]
+    t, pleth, marks = t[keep], pleth[keep], marks[keep]
+    red, ir, spo2, sao2 = red[keep], ir[keep], spo2[keep], sao2[keep]
+
+    return {
+        "signal": "spo2",
+        "params": prm,
+        "readings": monitor_readings(t, pleth, marks, spo2, sao2),
+        "t": to_list(t, 4),
+        "pleth": to_list(pleth, 4),
+        "marks": marks.tolist(),
+        "mark_labels": MARK_LABELS,
+        "spo2": to_list(spo2, 1),
+        "sao2": to_list(sao2, 2),
+        "red": to_list(red, 5),
+        "ir": to_list(ir, 5),
+    }
+
+
+def export_spo2(data, fmt="csv"):
+    '''
+    Convertit les données renvoyées par generate_spo2() en texte exportable.
+    fmt = "csv"  : une ligne par échantillon
+                   (time_s, pleth, mark, spo2_displayed, sao2_true, red, ir)
+    fmt = "json" : paramètres + mesures + échantillons
+    '''
+    if fmt == "csv":
+        def cell(v):
+            return "" if v is None else str(v)
+        lines = ["time_s,pleth_pct_dc,mark,spo2_displayed_pct,sao2_true_pct,red,ir"]
+        for i, t in enumerate(data["t"]):
+            mk = data["marks"][i]
+            label = data["mark_labels"][mk] if mk >= 0 else ""
+            lines.append(",".join([
+                cell(t), cell(data["pleth"][i]), label, cell(data["spo2"][i]),
+                cell(data["sao2"][i]), cell(data["red"][i]), cell(data["ir"][i]),
+            ]))
+        return "\n".join(lines) + "\n"
+    if fmt == "json":
+        content = dict(data)
+        content["exported_at"] = datetime.now().isoformat(timespec="seconds")
+        return json.dumps(content, indent=2, ensure_ascii=False)
+    raise ValueError(f"Format inconnu : {fmt} (csv ou json)")
+
+
+def save_spo2(data, folder="exports", formats=("csv", "json")):
+    '''Enregistre les données dans des fichiers horodatés ; renvoie les chemins créés'''
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    paths = []
+    for fmt in formats:
+        path = os.path.join(folder, f"spo2_{stamp}.{fmt}")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(export_spo2(data, fmt))
+        paths.append(path)
+    return paths
+
+
+# ======================================================================
+# Interface interactive matplotlib
+# ======================================================================
+
 def interactive_spo2():
 
     from matplotlib.widgets import Slider, Button, RadioButtons
@@ -334,48 +526,17 @@ def interactive_spo2():
     # Initial parameters
     # ----------------------------------
 
-    params = {
-        "time_to_draw": 10,
-        "sfppg": 125,
-        "hrmean": 75,
-        "hrstd": 1.0,
-        "sao2": 98,
-        "pi": 3.0,
-        "pvi": 5,
-        "rr_resp": 12,
-        "reflect": 0.5,
-        "cohb": 0,
-        "motion": 0.0,
-        "anoise": 0.0,
-        "desat": 0,
-        "desat_t": 40,
-        "desat_dur": 40,
-        "seed": 0,
-    }
+    params = dict(DEFAULT_PARAMS)
+    state = {"busy": False,   # suspend le rafraîchissement pendant un réglage groupé
+             "data": None}    # dernières données générées (pour l'export)
 
     def generate():
-        pleth, marks, red, ir, spo2, sao2 = spo2syn(
-            sfppg=params["sfppg"],
-            N=calc_N(params["hrmean"], max(params["time_to_draw"],
-                                           params["desat_t"] + params["desat_dur"] / 2
-                                           if params["desat"] > 0 else 0)),
-            anoise=params["anoise"],
-            hrmean=params["hrmean"],
-            hrstd=params["hrstd"],
-            sao2=params["sao2"],
-            pi=params["pi"],
-            reflect=params["reflect"],
-            pvi=params["pvi"],
-            fresp=params["rr_resp"] / 60,
-            cohb=params["cohb"],
-            motion=params["motion"],
-            desat=params["desat"],
-            desat_t=params["desat_t"],
-            desat_dur=params["desat_dur"],
-            seed=params["seed"],
-        )
-        t = np.arange(len(pleth)) / params["sfppg"]
-        return t, pleth, marks, spo2, sao2
+        data = generate_spo2(params)
+        state["data"] = data
+        return (np.asarray(data["t"]), np.asarray(data["pleth"]),
+                np.asarray(data["marks"]),
+                np.asarray(data["spo2"], dtype=float),   # None -> nan
+                np.asarray(data["sao2"]))
 
     t, pleth, marks, spo2, sao2 = generate()
 
@@ -433,35 +594,21 @@ def interactive_spo2():
         sliders[name] = Slider(slider_ax, label, minimum, maximum,
                                valinit=params[name])
 
-    left_col = [
-        ("time_to_draw", "Window (s)", 3, 120),
-        ("hrmean", "Heart rate (BPM)", 30, 180),
-        ("hrstd", "HR std (BPM)", 0, 10),
-        ("sao2", "True SaO2 (%)", 50, 100),
-        ("pi", "Perfusion index (%)", 0.1, 10),
-        ("pvi", "Resp. variation PVI (%)", 0, 40),
-        ("rr_resp", "Resp. rate (/min)", 6, 40),
-    ]
-    right_col = [
-        ("reflect", "Diastolic wave ratio", 0, 1),
-        ("cohb", "COHb (%)", 0, 40),
-        ("motion", "Motion artifact (%DC)", 0, 3),
-        ("anoise", "Noise (%DC)", 0, 0.1),
-        ("desat", "Desaturation depth (%)", 0, 40),
-        ("desat_t", "Desaturation center (s)", 0, 120),
-        ("desat_dur", "Desaturation length (s)", 10, 120),
-    ]
+    names = list(PARAM_SPECS)
+    left_col, right_col = names[:7], names[7:]
 
-    for row, (name, label, lo, hi) in enumerate(left_col):
-        create_slider(name, label, [0.15, 0.41 - row * 0.05, 0.27, 0.026], lo, hi)
-    for row, (name, label, lo, hi) in enumerate(right_col):
-        create_slider(name, label, [0.65, 0.41 - row * 0.05, 0.27, 0.026], lo, hi)
+    for row, name in enumerate(left_col):
+        spec = PARAM_SPECS[name]
+        create_slider(name, spec["label"], [0.15, 0.41 - row * 0.05, 0.27, 0.026],
+                      spec["min"], spec["max"])
+    for row, name in enumerate(right_col):
+        spec = PARAM_SPECS[name]
+        create_slider(name, spec["label"], [0.65, 0.41 - row * 0.05, 0.27, 0.026],
+                      spec["min"], spec["max"])
 
     # ----------------------------------
     # Update
     # ----------------------------------
-
-    state = {"busy": False}   # suspend le rafraîchissement pendant un réglage groupé des curseurs
 
     def redraw():
         try:
@@ -478,14 +625,13 @@ def interactive_spo2():
 
             w = params["time_to_draw"]
             ax.set_xlim(0, w)
-            visible = pleth[t <= w]
-            margin = 0.15 * (visible.max() - visible.min() + 1e-6)
-            ax.set_ylim(visible.min() - margin, visible.max() + 2.5 * margin)
+            margin = 0.15 * (pleth.max() - pleth.min() + 1e-6)
+            ax.set_ylim(pleth.min() - margin, pleth.max() + 2.5 * margin)
 
-            text, low, sat_true = monitor_readings(t, pleth, marks, spo2, sao2, w)
-            monitor.set_text(text)
-            monitor.set_color("#FF4C4C" if low else "#00E5FF")
-            true_txt.set_text(f"(true SaO2 at {w:.0f} s: {sat_true:.0f} %)")
+            readings = state["data"]["readings"]
+            monitor.set_text(format_monitor(readings))
+            monitor.set_color("#FF4C4C" if readings["alarm"] else "#00E5FF")
+            true_txt.set_text(f"(true SaO2 at {w:.0f} s: {readings['sao2']:.0f} %)")
             fig.canvas.draw_idle()
         except Exception as e:
             print("SpO2 generation error:", e)
@@ -511,9 +657,12 @@ def interactive_spo2():
     # Presets
     # ----------------------------------
 
-    fig.text(0.81, 0.665, "Clinical presets", fontsize=11, fontweight="bold")
-    radio_ax = fig.add_axes([0.81, 0.45, 0.18, 0.21])
-    radio = RadioButtons(radio_ax, list(PRESETS.keys()))
+    fig.text(0.81, 0.67, "Clinical presets", fontsize=14, fontweight="bold")
+    radio_ax = fig.add_axes([0.81, 0.445, 0.185, 0.22])
+    n_presets = len(PRESETS)
+    radio = RadioButtons(radio_ax, list(PRESETS.keys()),
+                         label_props={"fontsize": [13] * n_presets},
+                         radio_props={"s": [160] * n_presets})
     radio.on_clicked(lambda label: set_many(PRESETS[label]))
 
     # ----------------------------------
@@ -538,6 +687,37 @@ def interactive_spo2():
         redraw()
 
     new_button.on_clicked(new_beats)
+
+    export_button = Button(fig.add_axes([0.69, 0.03, 0.11, 0.045]), "Export data")
+    export_msg = fig.text(0.07, 0.045, "", fontsize=9, color="#2CA02C")
+
+    def export(event):
+        try:
+            paths = save_spo2(state["data"])
+            export_msg.set_color("#2CA02C")
+            export_msg.set_text("Exported: " + "  |  ".join(paths))
+        except Exception as e:
+            export_msg.set_color("#D62728")
+            export_msg.set_text(f"Export error: {e}")
+        fig.canvas.draw_idle()
+
+    export_button.on_clicked(export)
+
+    # ----------------------------------
+    # Afficher / cacher les points de contrôle des courbes
+    # ----------------------------------
+
+    points_button = Button(fig.add_axes([0.57, 0.03, 0.11, 0.045]), "Hide points")
+
+    def toggle_points(event):
+        visible = not markers[0].get_visible()
+        for m in markers:
+            m.set_visible(visible)
+        ax.get_legend().set_visible(visible)   # la légende ne décrit que les points
+        points_button.label.set_text("Hide points" if visible else "Show points")
+        fig.canvas.draw_idle()
+
+    points_button.on_clicked(toggle_points)
 
     redraw()
     plt.show()

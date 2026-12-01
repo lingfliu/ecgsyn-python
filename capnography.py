@@ -1,4 +1,8 @@
+import json
 import math
+import os
+from datetime import datetime
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -148,18 +152,23 @@ PHASE_COLORS = ["#2878B5", "#2CA02C", "#D62728", "#9467BD"]
 PHASE_LABELS = ["Phase II start", "Phase III start", "EtCO2", "Baseline"]
 
 
-def monitor_readings(t, co2, iphases, window):
-    '''Comme un moniteur, lit l'EtCO2 et la fréquence respiratoire à partir de la courbe'''
-    idx = np.where((iphases == 2) & (t <= window))[0]
-    if len(idx) == 0:
-        return "EtCO2   -- mmHg\nRR      -- /min"
-    et = np.mean(co2[idx])
-    if len(idx) >= 2:
-        rr = 60 / np.mean(np.diff(t[idx]))
-        rr_txt = f"{rr:5.0f}"
-    else:
-        rr_txt = "   --"
-    return f"EtCO2 {et:5.0f} mmHg\nRR    {rr_txt} /min"
+def monitor_readings(t, co2, iphases):
+    '''
+    Comme un moniteur, lit l'EtCO2 et la fréquence respiratoire à partir de la courbe.
+    Renvoie un dictionnaire de nombres (None si la valeur n'est pas mesurable).
+    '''
+    t, co2, iphases = np.asarray(t), np.asarray(co2), np.asarray(iphases)
+    idx = np.where(iphases == 2)[0]
+    etco2 = float(np.mean(co2[idx])) if len(idx) >= 1 else None
+    rr = float(60 / np.mean(np.diff(t[idx]))) if len(idx) >= 2 else None
+    return {"etco2": etco2, "rr": rr}
+
+
+def format_monitor(readings):
+    '''Texte affiché dans l'encadré noir façon moniteur'''
+    et = f"{readings['etco2']:5.0f}" if readings["etco2"] is not None else "   --"
+    rr = f"{readings['rr']:5.0f}" if readings["rr"] is not None else "   --"
+    return f"EtCO2 {et} mmHg\nRR    {rr} /min"
 
 
 def main():
@@ -208,6 +217,146 @@ PRESETS = {
 }
 
 
+# ======================================================================
+# API : fonctions utilisables sans interface graphique
+# (appelées par l'interface matplotlib ci-dessous ET par le back-end FastAPI)
+# ======================================================================
+
+# Paramètres par défaut d'une simulation
+DEFAULT_PARAMS = {
+    "time_to_draw": 20,
+    "sfco2": 100,
+    "rrmean": 15,
+    "rrstd": 1.0,
+    "ieratio": 2.0,
+    "etco2": 38,
+    "etco2std": 0.5,
+    "fico2": 0,
+    "risetime": 0.15,
+    "slope": 1.0,
+    "anoise": 0.0,
+    "seed": 0,
+}
+
+# Paramètres réglables : libellé et bornes (utilisés pour les curseurs,
+# côté matplotlib comme côté Vue)
+PARAM_SPECS = {
+    "time_to_draw": {"label": "Window (s)", "min": 5, "max": 60},
+    "rrmean": {"label": "Resp. rate (/min)", "min": 4, "max": 40},
+    "rrstd": {"label": "RR std (/min)", "min": 0, "max": 5},
+    "ieratio": {"label": "I:E ratio (1:x)", "min": 0.5, "max": 4},
+    "etco2": {"label": "EtCO2 (mmHg)", "min": 10, "max": 80},
+    "etco2std": {"label": "EtCO2 std (mmHg)", "min": 0, "max": 5},
+    "risetime": {"label": "Phase II rise (s)", "min": 0.05, "max": 1.5},
+    "slope": {"label": "Phase III slope (mmHg/s)", "min": 0, "max": 10},
+    "fico2": {"label": "Baseline FiCO2 (mmHg)", "min": 0, "max": 15},
+    "anoise": {"label": "Noise (mmHg)", "min": 0, "max": 3},
+}
+
+INT_PARAMS = {"sfco2", "seed"}
+
+
+def check_params(params=None):
+    '''
+    Complète les paramètres donnés avec les valeurs par défaut et les vérifie.
+    Lève ValueError si un paramètre est inconnu ou hors bornes.
+    '''
+    p = dict(DEFAULT_PARAMS)
+    for name, value in (params or {}).items():
+        if name not in DEFAULT_PARAMS:
+            raise ValueError(f"Paramètre inconnu : {name}")
+        value = int(value) if name in INT_PARAMS else float(value)
+        spec = PARAM_SPECS.get(name)
+        if spec and not spec["min"] <= value <= spec["max"]:
+            raise ValueError(f"{name} doit être entre {spec['min']} et {spec['max']}")
+        p[name] = value
+    if p["sfco2"] <= 0:
+        raise ValueError("sfco2 doit être > 0")
+    return p
+
+
+def generate_capno(params=None):
+    '''
+    Fonction principale : paramètres -> données du capnogramme.
+
+    params : dictionnaire (partiel ou complet) de paramètres, voir DEFAULT_PARAMS.
+    Renvoie un dictionnaire directement sérialisable en JSON :
+        signal     : "capnography"
+        params     : paramètres complets utilisés
+        readings   : valeurs lues comme sur un moniteur (etco2, rr)
+        t          : temps (s)
+        co2        : CO2 (mmHg)
+        phases     : marqueur de chaque échantillon (-1, 0, 1, 2, 3)
+        phase_labels : nom des marqueurs 0..3
+    '''
+    p = check_params(params)
+    co2, phases = capnosyn(
+        sfco2=p["sfco2"],
+        N=calc_N(p["rrmean"], p["time_to_draw"]),
+        anoise=p["anoise"],
+        rrmean=p["rrmean"],
+        rrstd=p["rrstd"],
+        ieratio=p["ieratio"],
+        etco2=p["etco2"],
+        etco2std=p["etco2std"],
+        fico2=p["fico2"],
+        risetime=p["risetime"],
+        slope=p["slope"],
+        seed=p["seed"],
+    )
+    t = np.arange(len(co2)) / p["sfco2"]
+
+    # On ne garde que la fenêtre demandée
+    keep = t <= p["time_to_draw"]
+    t, co2, phases = t[keep], co2[keep], phases[keep]
+
+    return {
+        "signal": "capnography",
+        "params": p,
+        "readings": monitor_readings(t, co2, phases),
+        "t": np.round(t, 4).tolist(),
+        "co2": np.round(co2, 3).tolist(),
+        "phases": phases.tolist(),
+        "phase_labels": PHASE_LABELS,
+    }
+
+
+def export_capno(data, fmt="csv"):
+    '''
+    Convertit les données renvoyées par generate_capno() en texte exportable.
+    fmt = "csv"  : une ligne par échantillon (time_s, co2_mmHg, phase)
+    fmt = "json" : paramètres + mesures + échantillons
+    '''
+    if fmt == "csv":
+        lines = ["time_s,co2_mmHg,phase"]
+        for t, c, ph in zip(data["t"], data["co2"], data["phases"]):
+            label = data["phase_labels"][ph] if ph >= 0 else ""
+            lines.append(f"{t},{c},{label}")
+        return "\n".join(lines) + "\n"
+    if fmt == "json":
+        content = dict(data)
+        content["exported_at"] = datetime.now().isoformat(timespec="seconds")
+        return json.dumps(content, indent=2, ensure_ascii=False)
+    raise ValueError(f"Format inconnu : {fmt} (csv ou json)")
+
+
+def save_capno(data, folder="exports", formats=("csv", "json")):
+    '''Enregistre les données dans des fichiers horodatés ; renvoie les chemins créés'''
+    os.makedirs(folder, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    paths = []
+    for fmt in formats:
+        path = os.path.join(folder, f"capno_{stamp}.{fmt}")
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(export_capno(data, fmt))
+        paths.append(path)
+    return paths
+
+
+# ======================================================================
+# Interface interactive matplotlib
+# ======================================================================
+
 def interactive_capno():
 
     from matplotlib.widgets import Slider, Button, RadioButtons
@@ -216,38 +365,15 @@ def interactive_capno():
     # Initial parameters
     # ----------------------------------
 
-    params = {
-        "time_to_draw": 20,
-        "sfco2": 100,
-        "rrmean": 15,
-        "rrstd": 1.0,
-        "ieratio": 2.0,
-        "etco2": 38,
-        "etco2std": 0.5,
-        "fico2": 0,
-        "risetime": 0.15,
-        "slope": 1.0,
-        "anoise": 0.0,
-        "seed": 0,
-    }
+    params = dict(DEFAULT_PARAMS)
+    state = {"busy": False,   # suspend le rafraîchissement pendant un réglage groupé
+             "data": None}    # dernières données générées (pour l'export)
 
     def generate():
-        co2, phases = capnosyn(
-            sfco2=params["sfco2"],
-            N=calc_N(params["rrmean"], params["time_to_draw"]),
-            anoise=params["anoise"],
-            rrmean=params["rrmean"],
-            rrstd=params["rrstd"],
-            ieratio=params["ieratio"],
-            etco2=params["etco2"],
-            etco2std=params["etco2std"],
-            fico2=params["fico2"],
-            risetime=params["risetime"],
-            slope=params["slope"],
-            seed=params["seed"],
-        )
-        t = np.arange(len(co2)) / params["sfco2"]
-        return t, co2, phases
+        data = generate_capno(params)
+        state["data"] = data
+        return (np.asarray(data["t"]), np.asarray(data["co2"]),
+                np.asarray(data["phases"]))
 
     t, co2, phases = generate()
 
@@ -292,31 +418,21 @@ def interactive_capno():
         sliders[name] = Slider(slider_ax, label, minimum, maximum,
                                valinit=params[name])
 
-    left_col = [
-        ("time_to_draw", "Window (s)", 5, 60),
-        ("rrmean", "Resp. rate (/min)", 4, 40),
-        ("rrstd", "RR std (/min)", 0, 5),
-        ("ieratio", "I:E ratio (1:x)", 0.5, 4),
-        ("etco2", "EtCO2 (mmHg)", 10, 80),
-    ]
-    right_col = [
-        ("etco2std", "EtCO2 std (mmHg)", 0, 5),
-        ("risetime", "Phase II rise (s)", 0.05, 1.5),
-        ("slope", "Phase III slope (mmHg/s)", 0, 10),
-        ("fico2", "Baseline FiCO2 (mmHg)", 0, 15),
-        ("anoise", "Noise (mmHg)", 0, 3),
-    ]
+    names = list(PARAM_SPECS)
+    left_col, right_col = names[:5], names[5:]
 
-    for row, (name, label, lo, hi) in enumerate(left_col):
-        create_slider(name, label, [0.14, 0.38 - row * 0.065, 0.28, 0.03], lo, hi)
-    for row, (name, label, lo, hi) in enumerate(right_col):
-        create_slider(name, label, [0.64, 0.38 - row * 0.065, 0.28, 0.03], lo, hi)
+    for row, name in enumerate(left_col):
+        spec = PARAM_SPECS[name]
+        create_slider(name, spec["label"], [0.14, 0.38 - row * 0.065, 0.28, 0.03],
+                      spec["min"], spec["max"])
+    for row, name in enumerate(right_col):
+        spec = PARAM_SPECS[name]
+        create_slider(name, spec["label"], [0.64, 0.38 - row * 0.065, 0.28, 0.03],
+                      spec["min"], spec["max"])
 
     # ----------------------------------
     # Update
     # ----------------------------------
-
-    state = {"busy": False}   # suspend le rafraîchissement pendant un réglage groupé des curseurs
 
     def redraw():
         try:
@@ -330,8 +446,7 @@ def interactive_capno():
                 )
             ax.set_xlim(0, params["time_to_draw"])
             ax.set_ylim(0, max(50, np.max(co2) + 8))
-            monitor.set_text(monitor_readings(t, co2, phases,
-                                              params["time_to_draw"]))
+            monitor.set_text(format_monitor(state["data"]["readings"]))
             fig.canvas.draw_idle()
         except Exception as e:
             print("Capnogram generation error:", e)
@@ -357,9 +472,12 @@ def interactive_capno():
     # Presets
     # ----------------------------------
 
-    fig.text(0.81, 0.70, "Clinical presets", fontsize=11, fontweight="bold")
-    radio_ax = fig.add_axes([0.81, 0.50, 0.17, 0.19])
-    radio = RadioButtons(radio_ax, list(PRESETS.keys()))
+    fig.text(0.81, 0.70, "Clinical presets", fontsize=14, fontweight="bold")
+    radio_ax = fig.add_axes([0.81, 0.44, 0.18, 0.25])
+    n_presets = len(PRESETS)
+    radio = RadioButtons(radio_ax, list(PRESETS.keys()),
+                         label_props={"fontsize": [13] * n_presets},
+                         radio_props={"s": [160] * n_presets})
     radio.on_clicked(lambda label: set_many(PRESETS[label]))
 
     # ----------------------------------
@@ -384,6 +502,37 @@ def interactive_capno():
         redraw()
 
     new_button.on_clicked(new_breaths)
+
+    export_button = Button(fig.add_axes([0.69, 0.04, 0.11, 0.05]), "Export data")
+    export_msg = fig.text(0.08, 0.055, "", fontsize=9, color="#2CA02C")
+
+    def export(event):
+        try:
+            paths = save_capno(state["data"])
+            export_msg.set_color("#2CA02C")
+            export_msg.set_text("Exported: " + "  |  ".join(paths))
+        except Exception as e:
+            export_msg.set_color("#D62728")
+            export_msg.set_text(f"Export error: {e}")
+        fig.canvas.draw_idle()
+
+    export_button.on_clicked(export)
+
+    # ----------------------------------
+    # Afficher / cacher les points de contrôle des courbes
+    # ----------------------------------
+
+    points_button = Button(fig.add_axes([0.57, 0.04, 0.11, 0.05]), "Hide points")
+
+    def toggle_points(event):
+        visible = not markers[0].get_visible()
+        for m in markers:
+            m.set_visible(visible)
+        ax.get_legend().set_visible(visible)   # la légende ne décrit que les points
+        points_button.label.set_text("Hide points" if visible else "Show points")
+        fig.canvas.draw_idle()
+
+    points_button.on_clicked(toggle_points)
 
     redraw()
     plt.show()
